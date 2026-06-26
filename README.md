@@ -1,175 +1,149 @@
 # Ad Agent — самооптимизирующий рекламный агент (прототип)
 
-Прототип агента, который ведёт рекламные кампании как дисциплинированный маркетолог: собирает метрики (показы, клики, заявки, конверсии), принимает решения, учится на результатах и подкручивает ставки/бюджеты.
+Прототип по ТЗ: агент ведёт рекламу как маркетолог, следит за **показами, CPC, заявками и конверсиями**, сам подкручивает ставки/бюджеты и **учится на метриках**.
 
-Мультиплощадочный мок (Yandex, Google, Instagram, Telegram) + заглушки live-адаптеров. Walkthrough: [BUILD.md](BUILD.md).
+Площадки: **Yandex, Google, Instagram, Telegram** — через единый адаптер. Сейчас работает реалистичный мок; live-адаптеры — заглушки под API-ключи.
+
+Подробный разбор «как собирал и почему»: **[BUILD.md](BUILD.md)**
 
 ---
 
 ## Быстрый старт
 
 ```bash
-# 1. Виртуальное окружение (рекомендуется)
 python -m venv .venv
 .venv\Scripts\activate          # Windows
-# source .venv/bin/activate   # macOS/Linux
-
-# 2. Зависимости
 pip install -r requirements.txt
 
-# 3. Симуляция 48 тиков (12 часов по 15 мин)
-python cli.py simulate 48
-
-# 4. Веб-дашборд (авто-тик каждые 5 сек)
-python server.py
-# → http://127.0.0.1:8000
+python cli.py platforms        # список площадок
+python cli.py simulate 48      # прогон 12 часов (48 × 15 мин)
+python server.py               # → http://127.0.0.1:8000
 ```
 
-### CLI команды
+---
 
-| Команда | Что делает |
-|---------|------------|
-| `python cli.py simulate 48` | Прогон 48 тиков, таблица до/после |
-| `python cli.py tick` | Один цикл оптимизации |
-| `python cli.py status --warmup 16` | Состояние после прогрева |
-| `python cli.py simulate 96 -o data/run.json` | Сохранить историю в JSON |
+## Соответствие ТЗ
 
-Параметры: `--target-cpa 500 --target-roas 3.0 --max-cpc 80`
+| Требование | Реализация |
+|------------|------------|
+| Любая площадка | `AdPlatformAdapter` + `registry.py` |
+| Яндекс / Google / Instagram / Telegram | 5 кампаний в моке + stubs (`yandex.py`, `google.py`, …) |
+| CPC, показы, заявки | `impressions`, `cpc`, `leads`, `cpl` |
+| Конверсии, выгода | `conversions`, `cpa`, `roas` |
+| Самоподкрутка | `optimizer/engine.py` — bid, budget, pause |
+| Самообучение | `metrics/store.py` → `campaign_learning` |
+| Рабочее ядро, не идеал | мок вместо live API |
+| Архитектура | см. ниже |
+| Потыкать | CLI + веб-дашборд |
 
 ---
 
 ## Архитектура
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                        AdAgent (оркестратор)                 │
-│   observe → compute → learn → decide → act → log           │
-└──────────┬──────────────┬──────────────┬────────────────────┘
-           │              │              │
-    ┌──────▼──────┐ ┌─────▼─────┐ ┌──────▼──────┐
-    │  Platform   │ │  Metrics  │ │  Optimizer  │
-    │  Adapter    │ │  Layer    │ │  Engine     │
-    └──────┬──────┘ └─────┬─────┘ └─────────────┘
-           │              │
-    mock_yandex      SQLite store
-    (или live API)   + KPI calc
+┌──────────────────────────────────────────────────────────┐
+│                     AdAgent (agent.py)                    │
+│        observe → compute → learn → decide → act → log     │
+└─────────┬─────────────────┬─────────────────┬────────────┘
+          │                 │                 │
+   ┌──────▼──────┐   ┌──────▼──────┐   ┌──────▼──────┐
+   │  Adapters   │   │   Metrics   │   │  Optimizer  │
+   │ mock + stubs│   │ collector + │   │   engine    │
+   │             │   │ SQLite store│   │             │
+   └─────────────┘   └─────────────┘   └─────────────┘
 ```
 
-### 1. Platform Adapter (`ad_agent/adapters/`)
+### 1. Адаптеры (`ad_agent/adapters/`)
 
-Единый интерфейс для любой площадки:
-
-- `list_campaigns()` — кампании
-- `get_stats()` — сырые данные (показы, клики, расход, конверсии, выручка)
-- `set_bid()`, `set_daily_budget()`, `set_status()` — действия агента
-
-**Сейчас:** `MockPlatformAdapter` — симулирует аукцион:
-- ставка → win rate → объём показов
-- скрытое качество аудитории → CVR (агент этого не видит, учится экспериментами)
-- суточный трафик, шум, pacing бюджета
-
-**Для продакшена:** пишется `YandexDirectAdapter`, реализующий тот же интерфейс. Ядро агента не меняется.
-
-### 2. Metrics Layer (`ad_agent/metrics/`)
-
-**Сырые данные** с площадки → **KPI маркетолога:**
-
-| Метрика | Формула |
-|---------|---------|
-| CPC | spend / clicks |
-| CPA | spend / conversions |
-| CTR | clicks / impressions |
-| CVR | conversions / clicks |
-| ROAS | revenue / spend |
-
-Всё пишется в SQLite (`data/agent.db`):
-- снимки метрик по тикам
-- журнал действий агента с причинами
-- **таблица обучения** — скользящее среднее CPA/ROAS по кампании при разных ставках
-
-### 3. Optimizer Engine (`ad_agent/optimizer/`)
-
-Мозг агента. Не ML-блэкбокс, а **прозрачные правила + память** — как junior+ маркетолог с чеклистом:
-
-| Ситуация | Действие |
-|----------|----------|
-| Потратили >1.5× CPA без конверсий | **Пауза** |
-| CPA > 2× цели при ≥2 конверсиях | **Пауза** |
-| CPA выше цели на 15%+ | **Снизить ставку** (пропорционально) |
-| CPA ниже цели + ROAS ок | **Поднять ставку** (масштабирование) |
-| CPC выше лимита | **Снизить ставку** |
-| Слабая vs сильная кампания | **Перераспределить бюджет** (15% от слабой → сильной) |
-
-**Самообучение:** после каждого тика обновляется `campaign_learning` с затухающим learning rate (`α = min(0.35, 2/n)`). Оптимизатор смешивает текущие метрики с накопленным опытом — меньше дёрганья на шуме.
-
-### 4. Цикл агента (`ad_agent/agent.py`)
+Единый контракт для любой площадки:
 
 ```python
-while running:
-    stats = platform.get_stats(lookback=24h)
-    metrics = collector.compute(stats)
-    store.save(metrics)
-    learning = store.get_learning_per_campaign()
-    actions = optimizer.decide(campaigns, metrics, learning)
-    apply(actions)  # bid / budget / pause
-    store.save_actions(with_reasons)
+list_campaigns()      # кампании
+get_stats()           # показы, клики, расход, заявки, конверсии
+set_bid()             # ставка
+set_daily_budget()    # бюджет
+set_status()          # пауза / старт
+```
+
+**Мок** (`mock_platform.py`) — аукцион, скрытое качество аудитории, шум. Агент не знает «какая кампания лучше» — находит экспериментами.
+
+### 2. Метрики (`ad_agent/metrics/`)
+
+Воронка: `показ → клик → заявка → конверсия`
+
+| KPI | Формула |
+|-----|---------|
+| CPC | spend / clicks |
+| CPL | spend / leads (заявка) |
+| CPA | spend / conversions |
+| CTR | clicks / impressions |
+| ROAS | revenue / spend |
+
+История в SQLite: снимки, действия с причинами, обучение (скользящее среднее CPL/CPA/ROAS).
+
+### 3. Самооптимизация (`ad_agent/optimizer/engine.py`)
+
+| Сигнал | Действие |
+|--------|----------|
+| Расход без заявок | Пауза |
+| CPL выше цели | Снизить ставку |
+| CPA выше цели | Снизить ставку |
+| CPL/CPA ниже цели + ROAS ок | Нарастить ставку |
+| CPC выше лимита | Снизить ставку |
+| Слабая vs сильная кампания | Перелить 15% бюджета |
+
+**Обучение:** `α = min(0.35, 2/n)` — оптимизатор смешивает текущие метрики с накопленным опытом.
+
+### 4. Цикл агента
+
+```python
+stats = platform.get_stats()
+metrics = collector.compute(stats)       # CPC, CPL, CPA, ROAS…
+store.save(metrics)
+learning = store.get_learning()
+actions = optimizer.decide(campaigns, metrics, learning)
+apply(actions)                           # bid / budget / pause
 ```
 
 ---
 
-## Почему так, а не иначе
+## CLI
 
-| Решение | Обоснование |
-|---------|-------------|
-| **Adapter pattern** | Яндекс, Google, Meta, Telegram — разные API, одна логика агента |
-| **Правила + learning memory** | Прозрачность: каждое действие с `reason`. LLM можно добавить поверх для креативов/таргетинга, но bid management — детерминирован |
-| **SQLite, не Kafka** | Прототип: достаточно для истории и обучения. В проде → Timescale/ClickHouse |
-| **Мок с скрытым quality** | Агент реально «не знает» какая кампания лучше — должен найти через эксперименты, как в жизни |
-| **ROAS primary, CPA guardrail** | Стандарт performance-маркетинга: максимизируем возврат, но не сливаем бюджет |
+| Команда | Описание |
+|---------|----------|
+| `python cli.py platforms` | Список площадок |
+| `python cli.py simulate 48` | Симуляция, таблица до/после |
+| `python cli.py tick` | Один цикл оптимизации |
+| `python cli.py status --warmup 16` | Состояние после прогрева |
 
-### Что добавить в v2
-
-- [ ] Live adapter: Yandex Direct API v5
-- [ ] Multi-goal: brand + performance
-- [ ] Thompson Sampling для распределения бюджета между кампаниями
-- [ ] Алерты в Telegram при аномалиях
-- [ ] LLM-слой для генерации объявлений и A/B гипотез
+Параметры: `--platform mock --target-cpl 200 --target-cpa 500 --target-roas 3.0 --max-cpc 80`
 
 ---
 
-## Структура проекта
+## Структура
 
 ```
 ядро/
 ├── ad_agent/
-│   ├── agent.py              # оркестратор
-│   ├── models.py               # типы данных
-│   ├── adapters/
-│   │   ├── base.py             # интерфейс площадки
-│   │   └── mock_platform.py    # реалистичный мок
-│   ├── metrics/
-│   │   ├── collector.py        # расчёт KPI
-│   │   └── store.py            # SQLite + обучение
-│   └── optimizer/
-│       └── engine.py           # решения агента
-├── cli.py                      # терминал
-├── server.py                   # веб-дашборд
+│   ├── agent.py                 # оркестратор
+│   ├── models.py
+│   ├── adapters/                # base, mock, yandex, google, instagram, telegram
+│   ├── metrics/                 # collector, store
+│   └── optimizer/               # engine
+├── cli.py
+├── server.py
 ├── static/index.html
+├── BUILD.md                     # как собирал (текст вместо видео)
 └── requirements.txt
 ```
 
 ---
 
-## Как я собирал (кратко)
+## Live API (следующий шаг)
 
-1. **Сначала контракт** — что агент может делать с любой площадкой (5 методов адаптера).
-2. **Потом мок** — без него нельзя тестировать оптимизацию; заложил скрытые параметры качества, чтобы агент реально учился, а не «знал ответ».
-3. **Метрики и память** — без истории нет самообучения; SQLite хранит и снимки, и экспоненциальное среднее по кампаниям.
-4. **Оптимизатор** — rule-based с пропорциональным управлением ставкой (как PID-lite): если CPA выше цели — режем, ниже — наращиваем.
-5. **UI** — CLI для быстрых прогонов, веб для «потыкать» вживую.
+Реализовать `YandexDirectAdapter.get_stats()` через API v5 — ядро агента не меняется.
 
----
-
-## Лицензия
-
-Прототип для оценки подхода. Используйте свободно.
+```bash
+# пока нет ключей — понятная ошибка:
+python cli.py tick --platform yandex
+```
