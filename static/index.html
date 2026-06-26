@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ad Agent — дашборд</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #1a1d27;
+      --border: #2a2f3d;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --accent: #6c9eff;
+      --green: #34d399;
+      --red: #f87171;
+      --yellow: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 24px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 { font-size: 1.5rem; font-weight: 600; }
+    .subtitle { color: var(--muted); font-size: 0.9rem; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .kpi label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi .value { font-size: 1.6rem; font-weight: 700; margin-top: 4px; }
+    .kpi .value.good { color: var(--green); }
+    .kpi .value.bad { color: var(--red); }
+    .actions-bar { display: flex; gap: 8px; }
+    button {
+      background: var(--accent);
+      color: #111;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+    button:hover { filter: brightness(1.1); }
+    button.secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    section { margin-bottom: 28px; }
+    h2 { font-size: 1rem; margin-bottom: 12px; color: var(--muted); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+    th { color: var(--muted); font-weight: 500; font-size: 0.75rem; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
+    .status { padding: 2px 8px; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }
+    .status.active { background: #064e3b; color: var(--green); }
+    .status.paused { background: #450a0a; color: var(--red); }
+    .log { max-height: 280px; overflow-y: auto; }
+    .log-item {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.85rem;
+    }
+    .log-item .reason { color: var(--muted); margin-top: 2px; }
+    .pulse { display: inline-block; width: 8px; height: 8px; background: var(--green); border-radius: 50%; animation: pulse 2s infinite; margin-right: 6px; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1><span class="pulse"></span>Ad Agent</h1>
+      <p class="subtitle">Yandex · Google · Instagram · Telegram · mock-симулятор</p>
+    </div>
+    <div class="actions-bar">
+      <button onclick="runTick()">+1 тик</button>
+      <button class="secondary" onclick="simulate(24)">+24 тика</button>
+      <button class="secondary" onclick="refresh()">Обновить</button>
+    </div>
+  </header>
+
+  <div class="kpis" id="kpis"></div>
+
+  <section>
+    <h2>Кампании</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Площадка</th><th>Название</th><th>Статус</th><th>Ставка</th><th>Бюджет</th>
+          <th>Заявки</th><th>CPL</th><th>ROAS</th><th>CPC</th><th>Конв.</th>
+        </tr>
+      </thead>
+      <tbody id="campaigns"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Действия агента</h2>
+    <div class="log card" id="actions" style="background:var(--card);border:1px solid var(--border);border-radius:10px;"></div>
+  </section>
+
+  <script>
+    const fmt = (n, d=0) => n?.toLocaleString('ru-RU', {maximumFractionDigits: d}) ?? '—';
+
+    async function refresh() {
+      const [state, actions] = await Promise.all([
+        fetch('/api/state').then(r => r.json()),
+        fetch('/api/actions').then(r => r.json()),
+      ]);
+      renderKpis(state);
+      renderCampaigns(state.campaigns);
+      renderActions(actions);
+    }
+
+    function renderKpis(state) {
+      const p = state.portfolio || {};
+      const t = state.targets || {};
+      const roasGood = p.roas >= t.target_roas;
+      const cpaGood = !p.cpa || p.cpa <= t.target_cpa;
+      const cplGood = !p.cpl || p.cpl <= t.target_cpl;
+      document.getElementById('kpis').innerHTML = `
+        <div class="kpi"><label>ROAS</label><div class="value ${roasGood?'good':'bad'}">${fmt(p.roas,2)}</div></div>
+        <div class="kpi"><label>CPL (заявка)</label><div class="value ${cplGood?'good':'bad'}">${fmt(p.cpl)}₽</div></div>
+        <div class="kpi"><label>CPA</label><div class="value ${cpaGood?'good':'bad'}">${fmt(p.cpa)}₽</div></div>
+        <div class="kpi"><label>Заявки</label><div class="value">${fmt(p.leads)}</div></div>
+        <div class="kpi"><label>Расход</label><div class="value">${fmt(p.spend)}₽</div></div>
+        <div class="kpi"><label>CPC</label><div class="value">${fmt(p.cpc)}₽</div></div>
+        <div class="kpi"><label>Тиков</label><div class="value">${state.tick_count}</div></div>
+      `;
+    }
+
+    function renderCampaigns(campaigns) {
+      document.getElementById('campaigns').innerHTML = (campaigns||[]).map(c => {
+        const m = c.metrics || {};
+        return `<tr>
+          <td>${c.platform}</td>
+          <td>${c.name}</td>
+          <td><span class="status ${c.status}">${c.status}</span></td>
+          <td>${fmt(c.bid)}₽</td>
+          <td>${fmt(c.daily_budget)}₽</td>
+          <td>${fmt(m.leads)}</td>
+          <td>${fmt(m.cpl)}₽</td>
+          <td>${fmt(m.roas,1)}</td>
+          <td>${fmt(m.cpc)}₽</td>
+          <td>${fmt(m.conversions)}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderActions(actions) {
+      document.getElementById('actions').innerHTML = (actions||[]).slice(0,30).map(a => `
+        <div class="log-item">
+          <strong>${a.action_type}</strong> · ${a.campaign_id}
+          ${a.old_value != null ? `(${a.old_value} → ${a.new_value})` : ''}
+          <div class="reason">${a.reason || ''}</div>
+        </div>
+      `).join('') || '<div class="log-item">Пока нет действий</div>';
+    }
+
+    async function runTick() {
+      await fetch('/api/tick', {method:'POST'});
+      refresh();
+    }
+
+    async function simulate(n) {
+      await fetch(`/api/simulate/${n}`, {method:'POST'});
+      refresh();
+    }
+
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
